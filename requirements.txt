@@ -1,4 +1,5 @@
 langgraph>=1.0
 langchain-core>=1.0
+pyjwt[crypto]>=2.8
 pytest>=8
 langchain-anthropic>=1.0   # only for examples/live_claude.py

@@ -25,7 +25,7 @@ def call_key(name, args):
 def check_call(name, args, policy, kill_switch, recent_keys):
     """recent_keys: keys of the agent's previous tool calls, oldest first."""
     if kill_switch.tripped:
-        return Decision(HALT, "kill_switch", kill_switch.reason or "Kill switch activated")
+        return Decision(HALT, "kill_switch", kill_switch.why)
 
     if name not in policy.allowed_tools:
         return Decision(BLOCK, "allow_list", f"'{name}' is not on the allow-list")
