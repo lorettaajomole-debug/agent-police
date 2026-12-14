@@ -6,6 +6,12 @@
 
 Money actions pause the graph with `interrupt()` until a person resumes it
 with Command(resume={"approved": True|False, "by": "<name>"}).
+
+With an `identity` and a `broker`, the agent has its own identity at other
+systems: before a protected tool runs, police fetches an access token for THIS
+agent through a Workload Authorization Grant (see wag.py). If the other
+system's authorization server says no, the call is blocked. The token is handed
+to the tool in its config as `access_token`, never shown to the model.
 """
 import operator
 from typing import Annotated
@@ -15,6 +21,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
 from .guards import ALLOW, BLOCK, HALT, NEEDS_HUMAN, call_key, check_call
+from .wag import AccessDenied
 
 
 class PoliceState(MessagesState):
@@ -31,14 +38,30 @@ def _previous_keys(messages):
     return keys
 
 
-def build_policed_agent(model, tools, policy, kill_switch, checkpointer=None):
+def build_policed_agent(model, tools, policy, kill_switch, checkpointer=None, identity=None, broker=None):
+    if policy.protected and not (identity and broker):
+        raise ValueError("protected tools need an identity and a broker, so the agent can get its own access tokens")
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
+    agent_id = identity.agent_id if identity else None
+
+    def record(**entry):
+        return {"agent": agent_id, **entry} if identity else entry
+
+    def access(call):
+        """Get this agent's token for a protected tool. Returns (token or None, refusal or None)."""
+        target = policy.resource_for(call["name"])
+        if target is None:
+            return None, None
+        try:
+            return broker.get(agent_id, *target), None
+        except AccessDenied as e:
+            return None, f"{target[0]} refused {identity.nickname or agent_id}: {e.description}"
 
     def agent(state):
         if kill_switch.tripped:
-            return {"halted": kill_switch.reason or "Kill switch activated",
-                    "audit": [{"tool": None, "guard": "kill_switch", "verdict": HALT, "reason": kill_switch.reason}]}
+            return {"halted": kill_switch.why,
+                    "audit": [record(tool=None, guard="kill_switch", verdict=HALT, reason=kill_switch.why)]}
         return {"messages": [bound.invoke(state["messages"])], "halted": ""}
 
     def police(state):
@@ -49,10 +72,17 @@ def build_policed_agent(model, tools, policy, kill_switch, checkpointer=None):
         for call in last.tool_calls:
             d = check_call(call["name"], call["args"], policy, kill_switch, history)
             history.append(call_key(call["name"], call["args"]))
-            entry = {"tool": call["name"], "args": call["args"], "guard": d.guard, "verdict": d.verdict, "reason": d.reason}
+            entry = record(tool=call["name"], args=call["args"], guard=d.guard, verdict=d.verdict, reason=d.reason)
 
-            if d.verdict == NEEDS_HUMAN:
-                answer = interrupt({"tool": call["name"], "args": call["args"], "reason": d.reason})
+            # the other system decides what this agent may reach; ask before bothering a human
+            if d.verdict in (ALLOW, NEEDS_HUMAN):
+                _, refused = access(call)
+                if refused:
+                    entry.update(guard="wag", verdict=BLOCK, reason=refused)
+
+            if entry["verdict"] == NEEDS_HUMAN:
+                answer = interrupt({"tool": call["name"], "args": call["args"], "reason": d.reason,
+                                    **({"agent": agent_id, "nickname": identity.nickname} if identity else {})})
                 ok = bool(isinstance(answer, dict) and answer.get("approved"))
                 who = answer.get("by", "a human") if isinstance(answer, dict) else "a human"
                 entry.update(verdict=ALLOW if ok else BLOCK, reason=f"{'Approved' if ok else 'Denied'} by {who}")
@@ -74,14 +104,24 @@ def build_policed_agent(model, tools, policy, kill_switch, checkpointer=None):
         out, audit = [], []
         for call in state["approved"]:
             if kill_switch.tripped:  # flipped while waiting: nothing more runs
-                out.append(ToolMessage(f"HALTED by Agent Police: {kill_switch.reason}", tool_call_id=call["id"], status="error"))
-                audit.append({"tool": call["name"], "args": call["args"], "guard": "kill_switch", "verdict": HALT, "reason": kill_switch.reason})
+                out.append(ToolMessage(f"HALTED by Agent Police: {kill_switch.why}", tool_call_id=call["id"], status="error"))
+                audit.append(record(tool=call["name"], args=call["args"], guard="kill_switch", verdict=HALT, reason=kill_switch.why))
                 continue
-            result = tools_by_name[call["name"]].invoke(call["args"])
+            token, refused = access(call)   # fresh check: access can change while a human decides
+            if refused:
+                out.append(ToolMessage(f"BLOCKED by Agent Police: {refused}", tool_call_id=call["id"], status="error"))
+                audit.append(record(tool=call["name"], args=call["args"], guard="wag", verdict=BLOCK, reason=refused))
+                continue
+            config = {"configurable": {"agent_id": agent_id, "access_token": token.token}} if token else None
+            try:
+                result = tools_by_name[call["name"]].invoke(call["args"], config=config)
+            except AccessDenied as e:   # the system itself turned the token away
+                result = f"ERROR from {policy.resource_for(call['name'])[0]}: {e.description}"
+                audit.append(record(tool=call["name"], args=call["args"], guard="resource_server", verdict=BLOCK, reason=e.description))
             out.append(ToolMessage(str(result), tool_call_id=call["id"]))
         update = {"messages": out, "approved": [], "audit": audit}
         if kill_switch.tripped:
-            update["halted"] = kill_switch.reason or "Kill switch activated"
+            update["halted"] = kill_switch.why
         return update
 
     def after_agent(state):
