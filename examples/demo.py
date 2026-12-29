@@ -28,7 +28,7 @@ script = [
 ]
 app = build_policed_agent(ScriptedModel(script=script), ALL_TOOLS, policy, KillSwitch(), InMemorySaver())
 cfg = {"configurable": {"thread_id": "demo"}}
-ICON = {"allow": "ALLOWED", "block": "BLOCKED", "halt": "STOPPED"}
+ICON = {"allow": "ALLOWED", "block": "BLOCKED", "halt": "STOPPED", "error": "FAILED"}
 
 result = app.invoke({"messages": [("user", "Sort out this week's supplier payments.")]}, cfg)
 while result.get("__interrupt__"):
